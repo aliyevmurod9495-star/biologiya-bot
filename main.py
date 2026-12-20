@@ -32,6 +32,7 @@ import yopiq_test_manager
 import io
 import titul_checker
 import certificate_generator
+import video_manager
 
 # Milliy sertifikat bazasini ishga tushirish
 try:
@@ -455,6 +456,9 @@ async def handle_admin_panel(message: Message):
         ],
         [
             InlineKeyboardButton(text="🎯 Milliy Sertifikat Natijalari", callback_data="admin_milliy_stats"),
+            InlineKeyboardButton(text="🎬 Video yechimlar", callback_data="vadm_menu")
+        ],
+        [
             InlineKeyboardButton(text="🔄 Yangilash", callback_data="admin_refresh")
         ]
     ])
@@ -470,6 +474,8 @@ async def handle_admin_panel(message: Message):
         "• <code>/allow &lt;ID&gt; [kun]</code> — Foydalanuvchiga obuna berish (sukut bo'yicha 30 kun)\n"
         "• <code>/extend &lt;ID&gt; [kun]</code> — Foydalanuvchi obunasini uzaytirish (sukut bo'yicha +30 kun)\n"
         "• <code>/block &lt;ID&gt;</code> — Foydalanuvchini bloklash (ruxsatini bekor qilish)\n"
+        "• <code>/videos_admin</code> — Video yechimlar boshqaruvi\n"
+        "• <code>/video_allow &lt;ID&gt; [kun]</code> — O'quvchiga pullik videolarni ochish\n"
         "• <code>/milliy</code> — Milliy sertifikat topshiriqlari va statistikasi\n"
         "• <code>/report</code> — O'quvchilarning umumiy o'zlashtirish hisoboti\n"
         "• <code>/report &lt;ID&gt;</code> — Muayyan o'quvchi bo'yicha batafsil hisobot\n"
@@ -500,6 +506,9 @@ async def handle_admin_refresh(callback: CallbackQuery):
         ],
         [
             InlineKeyboardButton(text="🎯 Milliy Sertifikat Natijalari", callback_data="admin_milliy_stats"),
+            InlineKeyboardButton(text="🎬 Video yechimlar", callback_data="vadm_menu")
+        ],
+        [
             InlineKeyboardButton(text="🔄 Yangilash", callback_data="admin_refresh")
         ]
     ])
@@ -514,6 +523,8 @@ async def handle_admin_refresh(callback: CallbackQuery):
         "• <code>/allow &lt;ID&gt; [kun]</code> — Foydalanuvchiga obuna berish (sukut bo'yicha 30 kun)\n"
         "• <code>/extend &lt;ID&gt; [kun]</code> — Foydalanuvchi obunasini uzaytirish (sukut bo'yicha +30 kun)\n"
         "• <code>/block &lt;ID&gt;</code> — Foydalanuvchini bloklash\n"
+        "• <code>/videos_admin</code> — Video yechimlar boshqaruvi\n"
+        "• <code>/video_allow &lt;ID&gt; [kun]</code> — O'quvchiga pullik videolarni ochish\n"
         "• <code>/milliy</code> — Milliy sertifikat topshiriqlari va statistikasi\n"
         "• <code>/report</code> — O'quvchilarning umumiy o'zlashtirish hisoboti\n"
         "• <code>/report &lt;ID&gt;</code> — Muayyan o'quvchi bo'yicha batafsil hisobot\n"
@@ -950,6 +961,75 @@ async def handle_cmd_block(message: Message):
         await bot.send_message(target_id, "🔒 <b>Sizning botdan foydalanish ruxsatingiz bekor qilindi.</b>")
     except Exception:
         pass
+
+
+@dp.message(Command("videos_admin", "add_video"))
+async def handle_cmd_videos_admin(message: Message):
+    if not (await database.is_admin(message.from_user.id) or message.from_user.id in config.ADMIN_IDS):
+        return
+    await video_manager.show_admin_videos_panel(message)
+
+
+@dp.message(Command("video_allow"))
+async def handle_cmd_video_allow(message: Message):
+    if not (await database.is_admin(message.from_user.id) or message.from_user.id in config.ADMIN_IDS):
+        return
+    args = message.text.split()
+    if len(args) < 2 or not args[1].isdigit():
+        await message.answer("⚠️ Foydalanish: <code>/video_allow &lt;USER_ID&gt; [kunlar (0=cheksiz, sukut=30)]</code>")
+        return
+    target_id = int(args[1])
+    days = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 30
+    end_dt = await database.set_video_subscription(target_id, days=days)
+    period = f"{days} kun ({end_dt.strftime('%d.%m.%Y')} gacha)" if end_dt else "Cheksiz (VIP)"
+    await message.answer(f"💎 <b>{target_id}</b> ga VIP video obuna berildi: <b>{period}</b>")
+    try:
+        await bot.send_message(
+            target_id,
+            f"🎉 <b>Tabriklaymiz! Sizga VIP Video obuna faollashtirildi!</b>\n📅 Muddat: <b>{period}</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🎬 Video yechimlarni ko'rish", callback_data="vcat_menu")]
+            ])
+        )
+    except Exception:
+        pass
+
+
+@dp.message(Command("video_block"))
+async def handle_cmd_video_block(message: Message):
+    if not (await database.is_admin(message.from_user.id) or message.from_user.id in config.ADMIN_IDS):
+        return
+    args = message.text.split()
+    if len(args) < 2 or not args[1].isdigit():
+        await message.answer("⚠️ Foydalanish: <code>/video_block &lt;USER_ID&gt;</code>")
+        return
+    target_id = int(args[1])
+    await database.revoke_video_subscription(target_id)
+    await message.answer(f"🔒 <b>{target_id}</b> foydalanuvchining VIP video obunasi bekor qilindi.")
+
+
+@dp.message(F.video)
+async def handle_incoming_video_msg(message: Message):
+    """Admin botga video yuborsa, video yechim yuklash ustasini ochish"""
+    if not message.from_user:
+        return
+    if await database.is_admin(message.from_user.id) or message.from_user.id in config.ADMIN_IDS:
+        await video_manager.handle_admin_incoming_video(message)
+    else:
+        await message.answer("ℹ️ Video yechimlarni ko‘rish uchun <b>«🎥 Video darslar»</b> menyusidan foydalaning.")
+
+
+@dp.callback_query(
+    F.data.startswith("vcat_")
+    | F.data.startswith("vwatch_")
+    | F.data.startswith("vmilliy_")
+    | F.data.startswith("vyozma_")
+    | F.data.startswith("vpay_")
+    | F.data.startswith("vadm_")
+    | F.data.startswith("vwiz_")
+)
+async def handle_video_callbacks(callback: CallbackQuery):
+    await video_manager.handle_wizard_callback(callback)
 
 
 @dp.message(Command("add_admin"))
@@ -1781,29 +1861,33 @@ async def finish_quiz(user_id: int):
 # ==========================================
 @dp.message(F.text == "🎥 Video darslar")
 async def show_videos_menu(message: Message):
-    """Video darslar katalogi"""
+    """Video darslar va masalalar video yechimlari katalogi"""
     user_id = message.from_user.id
     grade = await database.get_user_grade(user_id)
     grade_name = GRADE_NAMES.get(grade, f"{grade}-sinf")
+    v_stats = await database.get_video_stats()
+
+    buttons = [
+        [InlineKeyboardButton(
+            text=f"🎬 Masalalar Video Yechimlari ({v_stats['total']} ta)",
+            callback_data="vcat_menu"
+        )]
+    ]
 
     videos = materials.VIDEO_LESSONS.get(grade, [])
-    if not videos:
-        await message.answer(
-            f"🎥 <b>{grade_name}</b> bo'yicha video darslar yuklanmoqda.\n"
-            "Hozirda 8-sinf anatomiyasi bo'yicha to'liq video darslar mavjud!",
-            reply_markup=MAIN_KEYBOARD
-        )
-        return
-
-    buttons = []
     for v in videos:
         buttons.append([
             InlineKeyboardButton(text=f"🎥 {v['title']}", callback_data=f"vid_{grade}_{v['id']}")
         ])
 
+    extra_note = (
+        "\n\n<i>Shuningdek, yuqoridagi tugma orqali Milliy Sertifikat va genetika masalalarining video yechimlarini ko'rishingiz mumkin!</i>"
+        if not videos else ""
+    )
     await message.answer(
-        f"🎥 <b>{grade_name} — Video Darslar</b>\n\n"
-        "Mavzuni mukammal o'zlashtirish uchun kerakli videoni tanlang:",
+        f"🎥 <b>{grade_name} — Video Darslar va Video Yechimlar</b>\n\n"
+        "Masalalar video yechimlari yoki mavzuga oid videoni tanlang:"
+        f"{extra_note}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
@@ -2136,6 +2220,7 @@ async def show_problems_main_menu(message: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📖 Yechish qoidalari va formulalari", callback_data="prob_rules_list")],
         [InlineKeyboardButton(text="✍️ Namunaviy masalalar (Yechimlari bilan)", callback_data="prob_practice_list")],
+        [InlineKeyboardButton(text="🎬 Masalalar Video Yechimlari", callback_data="vcat_menu")],
         [InlineKeyboardButton(text="📋 Uyga vazifalar (Topshiriqlar)", callback_data="prob_hw_list")],
         [InlineKeyboardButton(text="📊 Masalalar bo'yicha ko'rsatkichim", callback_data="prob_my_stats")]
     ])
@@ -2152,6 +2237,7 @@ async def prob_menu_cb(callback: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📖 Yechish qoidalari va formulalari", callback_data="prob_rules_list")],
         [InlineKeyboardButton(text="✍️ Namunaviy masalalar (Yechimlari bilan)", callback_data="prob_practice_list")],
+        [InlineKeyboardButton(text="🎬 Masalalar Video Yechimlari", callback_data="vcat_menu")],
         [InlineKeyboardButton(text="📋 Uyga vazifalar (Topshiriqlar)", callback_data="prob_hw_list")],
         [InlineKeyboardButton(text="📊 Masalalar bo'yicha ko'rsatkichim", callback_data="prob_my_stats")]
     ])
@@ -2671,6 +2757,9 @@ KNOWN_BUTTONS = [
 @dp.message(F.text & ~F.text.startswith("/") & ~F.text.in_(KNOWN_BUTTONS))
 async def handle_user_free_text(message: Message):
     """Foydalanuvchi erkin savol yozganda AI orqali javob berish"""
+    # 0. Agar admin video yuklash ustasida matn kiritayotgan bo'lsa
+    if await video_manager.handle_wizard_text(message):
+        return
     # 1. Agar foydalanuvchi yopiq test sessiyasida bo'lsa, javobni tekshirish
     if await yopiq_test_manager.process_yopiq_answer(bot, message):
         return
@@ -2928,9 +3017,13 @@ async def yozma_problem_callback(callback: CallbackQuery):
     )
 
     buttons = [
-        [InlineKeyboardButton(text="💡 Etalon Yechimni ko'rish (Foto)", callback_data=f"yozmasol_{day_num}_{prob_idx}")],
-        [InlineKeyboardButton(text="🔙 Kun masalalariga qaytish", callback_data=f"yozmaday_{day_num}")]
+        [InlineKeyboardButton(text="💡 Etalon Yechimni ko'rish (Foto)", callback_data=f"yozmasol_{day_num}_{prob_idx}")]
     ]
+    vid = await database.get_video_by_target("yozma", f"{day_num}_{prob_idx}")
+    if vid:
+        v_badge = "🆓 Bepul" if int(vid.get("is_free", 1)) == 1 else "💎 VIP"
+        buttons.append([InlineKeyboardButton(text=f"🎥 Video yechimni ko'rish ({v_badge})", callback_data=f"vyozma_{day_num}_{prob_idx}")])
+    buttons.append([InlineKeyboardButton(text="🔙 Kun masalalariga qaytish", callback_data=f"yozmaday_{day_num}")])
     await callback.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
@@ -3043,12 +3136,16 @@ async def mvar_select_handler(callback: CallbackQuery):
         "2. Testni ishlab, titulni bo'yang va yozma ishlarni daftarga yozing.\n"
         "3. Ishlab bo'lgach, <b>«📤 Javoblarni yuborish va tekshirtirish»</b> tugmasini bosing!"
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    var_videos = await database.get_videos_for_prefix("milliy", f"{test_code}_")
+    kb_rows = [
         [InlineKeyboardButton(text="📥 Test & Yozma ish savollari (PDF) 📄", callback_data=f"dl_mvar_{test_code}")],
         [InlineKeyboardButton(text="📥 Rasmiy Titul Blanki (PDF) 📄", callback_data="download_titul_pdf")],
         [InlineKeyboardButton(text="📤 Javoblarni yuborish va tekshirtirish ✅", callback_data=f"submit_mvar_{test_code}")],
-        [InlineKeyboardButton(text="🔙 Boshqa variantni tanlash", callback_data="open_milliy_menu")]
-    ])
+    ]
+    if var_videos:
+        kb_rows.append([InlineKeyboardButton(text=f"🎥 Video yechimlar ({len(var_videos)} ta)", callback_data=f"vmilliy_{test_code}")])
+    kb_rows.append([InlineKeyboardButton(text="🔙 Boshqa variantni tanlash", callback_data="open_milliy_menu")])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     await callback.message.edit_text(text, reply_markup=kb)
 
 
@@ -3180,7 +3277,11 @@ async def download_titul_pdf_handler(callback: CallbackQuery):
 # ==========================================================
 @dp.message(F.photo)
 async def handle_photo_titul_checker(message: Message, bot: Bot):
-    """Foydalanuvchi yuborgan fotosuratni AI orqali tekshirish"""
+    """Foydalanuvchi yuborgan fotosuratni AI orqali tekshirish (yoki to'lov cheki bo'lsa adminga yuborish)"""
+    if message.from_user and message.from_user.id in video_manager.student_payment_states:
+        await video_manager.handle_payment_receipt_photo(message, bot)
+        return
+
     status_msg = await message.answer(
         "🔎 <b>Sun'iy intellekt (Gemini Vision) titulni tahlil qilmoqda...</b>\n"
         "<i>Iltimos, 5-10 soniya kuting, natija hisoblanmoqda... ⏳</i>"
@@ -3203,10 +3304,17 @@ async def handle_photo_titul_checker(message: Message, bot: Bot):
         )
 
         # Natijani xabarga chiqaramiz
-        after_kb = InlineKeyboardMarkup(inline_keyboard=[
+        after_rows = []
+        graded_code = str(raw_data.get("test_code", expected_code or "")) if raw_data else (expected_code or "")
+        if graded_code:
+            var_videos = await database.get_videos_for_prefix("milliy", f"{graded_code}_")
+            if var_videos:
+                after_rows.append([InlineKeyboardButton(text=f"🎥 Ushbu variant video yechimlari ({len(var_videos)} ta)", callback_data=f"vmilliy_{graded_code}")])
+        after_rows.extend([
             [InlineKeyboardButton(text="🎯 Boshqa variantni tanlash", callback_data="open_milliy_menu")],
             [InlineKeyboardButton(text="🚀 Mini Ilovada Ochish 📱", web_app=WebAppInfo(url=get_webapp_url()))]
         ])
+        after_kb = InlineKeyboardMarkup(inline_keyboard=after_rows)
         await status_msg.edit_text(res_text, parse_mode="HTML", reply_markup=after_kb)
 
         # 1. Titul varaqasi tekshirilgan bo'lsa, rasmiy Sertifikat kartasini yasab yuboramiz

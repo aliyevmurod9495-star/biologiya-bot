@@ -8,6 +8,7 @@ import config
 
 DB_PATH = "bot_database.sqlite"
 BACKUP_FILE = "users_backup.json"
+VIDEO_BACKUP_FILE = "video_solutions_backup.json"
 
 async def export_users_backup() -> str:
     """Barcha foydalanuvchilar va ularning obunalarini users_backup.json ga zaxiralash"""
@@ -20,7 +21,7 @@ async def export_users_backup() -> str:
             db.row_factory = aiosqlite.Row
             async with db.execute("""
                 SELECT user_id, full_name, username, current_grade, is_allowed, 
-                       subscription_until, total_tests, correct_answers 
+                       subscription_until, is_video_vip, video_sub_until, total_tests, correct_answers 
                 FROM users
             """) as cur:
                 rows = await cur.fetchall()
@@ -55,13 +56,18 @@ async def restore_users_backup(file_path: Optional[str] = None) -> int:
                 if u_id in config.ADMIN_IDS:
                     continue
                 await db.execute("""
-                    INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, subscription_until, total_tests, correct_answers)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, subscription_until, is_video_vip, video_sub_until, total_tests, correct_answers)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         is_allowed = MAX(users.is_allowed, excluded.is_allowed),
                         subscription_until = CASE
                             WHEN excluded.subscription_until IS NOT NULL THEN excluded.subscription_until
                             ELSE users.subscription_until
+                        END,
+                        is_video_vip = MAX(users.is_video_vip, excluded.is_video_vip),
+                        video_sub_until = CASE
+                            WHEN excluded.video_sub_until IS NOT NULL THEN excluded.video_sub_until
+                            ELSE users.video_sub_until
                         END,
                         full_name = excluded.full_name,
                         username = excluded.username,
@@ -73,6 +79,8 @@ async def restore_users_backup(file_path: Optional[str] = None) -> int:
                     u.get("current_grade") or "8",
                     u.get("is_allowed", 0),
                     u.get("subscription_until"),
+                    u.get("is_video_vip", 0),
+                    u.get("video_sub_until"),
                     u.get("total_tests", 0),
                     u.get("correct_answers", 0)
                 ))
@@ -94,6 +102,8 @@ async def init_db():
                 current_grade TEXT DEFAULT '8',
                 is_allowed INTEGER DEFAULT 0,
                 subscription_until TIMESTAMP,
+                is_video_vip INTEGER DEFAULT 0,
+                video_sub_until TIMESTAMP,
                 total_tests INTEGER DEFAULT 0,
                 correct_answers INTEGER DEFAULT 0,
                 joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -113,6 +123,16 @@ async def init_db():
 
         try:
             await db.execute("ALTER TABLE users ADD COLUMN subscription_until TIMESTAMP")
+        except Exception:
+            pass
+
+        try:
+            await db.execute("ALTER TABLE users ADD COLUMN is_video_vip INTEGER DEFAULT 0")
+        except Exception:
+            pass
+
+        try:
+            await db.execute("ALTER TABLE users ADD COLUMN video_sub_until TIMESTAMP")
         except Exception:
             pass
 
@@ -194,13 +214,36 @@ async def init_db():
             )
         """)
 
+        # 4. Masalalar video yechimlari jadvali (Telegram file_id + YouTube havola)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS video_solutions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                telegram_file_id TEXT DEFAULT '',
+                youtube_url TEXT DEFAULT '',
+                duration INTEGER DEFAULT 0,
+                is_free INTEGER DEFAULT 1,
+                views_count INTEGER DEFAULT 0,
+                created_by INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(category, target_key)
+            )
+        """)
+
         await db.commit()
 
-    # Baza yangi yoki server qayta yuklangan bo'lsa, zaxiradagi foydalanuvchilar va muddatlarni tiklash
+    # Baza yangi yoki server qayta yuklangan bo'lsa, zaxiradagi foydalanuvchilar va videolarni tiklash
     try:
         await restore_users_backup()
     except Exception as e:
         logging.warning(f"Zaxirani tiklashda ogohlantirish: {e}")
+    try:
+        await restore_videos_backup()
+    except Exception as e:
+        logging.warning(f"Video zaxirasini tiklashda ogohlantirish: {e}")
 
 
 async def is_admin(user_id: int) -> bool:
@@ -371,12 +414,14 @@ async def set_user_subscription(user_id: int, days: int = 30) -> Optional[dateti
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, subscription_until)
-            VALUES (?, 'Foydalanuvchi', '', '8', 1, ?)
+            INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, subscription_until, is_video_vip, video_sub_until)
+            VALUES (?, 'Foydalanuvchi', '', '8', 1, ?, 1, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 is_allowed = 1,
-                subscription_until = excluded.subscription_until
-        """, (user_id, new_end_str))
+                subscription_until = excluded.subscription_until,
+                is_video_vip = 1,
+                video_sub_until = excluded.video_sub_until
+        """, (user_id, new_end_str, new_end_str))
         await db.commit()
     await export_users_backup()
     return new_end
@@ -390,18 +435,20 @@ async def set_user_allowed(user_id: int, is_allowed: int = 1, days: Optional[int
         else:
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("""
-                    INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, subscription_until)
-                    VALUES (?, 'Foydalanuvchi', '', '8', 1, NULL)
+                    INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, subscription_until, is_video_vip, video_sub_until)
+                    VALUES (?, 'Foydalanuvchi', '', '8', 1, NULL, 1, NULL)
                     ON CONFLICT(user_id) DO UPDATE SET
                         is_allowed = 1,
-                        subscription_until = NULL
+                        subscription_until = NULL,
+                        is_video_vip = 1,
+                        video_sub_until = NULL
                 """, (user_id,))
                 await db.commit()
             await export_users_backup()
             return None
     else:
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET is_allowed = 0 WHERE user_id = ?", (user_id,))
+            await db.execute("UPDATE users SET is_allowed = 0, is_video_vip = 0 WHERE user_id = ?", (user_id,))
             await db.commit()
         await export_users_backup()
         return None
@@ -814,3 +861,310 @@ async def get_all_students_mastery_summary() -> List[Dict[str, Any]]:
         if report:
             summary.append(report)
     return summary
+
+
+# ==========================================
+# 8. VIDEO YECHIMLAR VA PREMIUM VIDEO OBUNA
+# ==========================================
+
+async def export_videos_backup() -> str:
+    """Barcha video yechimlarni (file_id va YouTube havolalar) JSON ga zaxiralash"""
+    try:
+        data = {
+            "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "videos": []
+        }
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT category, target_key, title, description, telegram_file_id,
+                       youtube_url, duration, is_free, views_count, created_by, created_at
+                FROM video_solutions
+                ORDER BY id ASC
+            """) as cur:
+                rows = await cur.fetchall()
+                for r in rows:
+                    data["videos"].append(dict(r))
+        with open(VIDEO_BACKUP_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return VIDEO_BACKUP_FILE
+    except Exception as e:
+        logging.warning(f"export_videos_backup ogohlantirish: {e}")
+        return VIDEO_BACKUP_FILE
+
+
+async def restore_videos_backup(file_path: Optional[str] = None) -> int:
+    """video_solutions_backup.json dan video yechimlarni tiklash"""
+    target_path = file_path or VIDEO_BACKUP_FILE
+    if not os.path.exists(target_path):
+        return 0
+    restored = 0
+    try:
+        with open(target_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        videos = data.get("videos", [])
+        if not videos:
+            return 0
+        async with aiosqlite.connect(DB_PATH) as db:
+            for v in videos:
+                cat = v.get("category")
+                tkey = v.get("target_key")
+                if not cat or not tkey:
+                    continue
+                await db.execute("""
+                    INSERT INTO video_solutions
+                        (category, target_key, title, description, telegram_file_id, youtube_url, duration, is_free, views_count, created_by)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(category, target_key) DO UPDATE SET
+                        title = excluded.title,
+                        description = excluded.description,
+                        telegram_file_id = CASE
+                            WHEN excluded.telegram_file_id != '' THEN excluded.telegram_file_id
+                            ELSE video_solutions.telegram_file_id
+                        END,
+                        youtube_url = CASE
+                            WHEN excluded.youtube_url != '' THEN excluded.youtube_url
+                            ELSE video_solutions.youtube_url
+                        END,
+                        duration = MAX(video_solutions.duration, excluded.duration),
+                        is_free = excluded.is_free,
+                        views_count = MAX(video_solutions.views_count, excluded.views_count)
+                """, (
+                    cat,
+                    tkey,
+                    v.get("title") or "Video yechim",
+                    v.get("description") or "",
+                    v.get("telegram_file_id") or "",
+                    v.get("youtube_url") or "",
+                    int(v.get("duration") or 0),
+                    int(v.get("is_free", 1)),
+                    int(v.get("views_count") or 0),
+                    int(v.get("created_by") or 0)
+                ))
+                restored += 1
+            await db.commit()
+        logging.info(f"Zaxiradan {restored} ta video yechim tiklandi.")
+    except Exception as e:
+        logging.warning(f"restore_videos_backup ogohlantirish: {e}")
+    return restored
+
+
+async def set_video_subscription(user_id: int, days: int = 30) -> Optional[datetime]:
+    """Foydalanuvchiga Pullik video yechimlar uchun VIP obuna berish (days=0 -> cheksiz)"""
+    now = datetime.now()
+    if days == 0:
+        new_end = None
+        new_end_str = None
+    else:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT video_sub_until FROM users WHERE user_id = ?", (user_id,)) as cur:
+                row = await cur.fetchone()
+                current_end = parse_db_datetime(row[0]) if row else None
+        if current_end and current_end > now:
+            new_end = current_end + timedelta(days=days)
+        else:
+            new_end = now + timedelta(days=days)
+        new_end_str = new_end.strftime("%Y-%m-%d %H:%M:%S")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO users (user_id, full_name, username, current_grade, is_allowed, is_video_vip, video_sub_until)
+            VALUES (?, 'Foydalanuvchi', '', '8', 1, 1, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                is_video_vip = 1,
+                video_sub_until = excluded.video_sub_until
+        """, (user_id, new_end_str))
+        await db.commit()
+    await export_users_backup()
+    return new_end
+
+
+async def revoke_video_subscription(user_id: int):
+    """Foydalanuvchining Pullik video yechim obunasini bekor qilish"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET is_video_vip = 0 WHERE user_id = ?", (user_id,))
+        await db.commit()
+    await export_users_backup()
+
+
+async def get_video_subscription_info(user_id: int) -> Dict[str, Any]:
+    """Foydalanuvchida Pullik (Premium) video yechimlarni ko'rish huquqi borligini tekshirish"""
+    if await is_admin(user_id):
+        return {"has_access": True, "is_lifetime": True, "formatted_date": "Cheksiz (Admin)", "days_left": 9999}
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT is_video_vip, video_sub_until, is_allowed, subscription_until FROM users WHERE user_id = ?",
+            (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+
+    if not row:
+        return {"has_access": False, "is_lifetime": False, "formatted_date": "Obuna yo'q", "days_left": 0}
+
+    is_vip = bool(row[0])
+    vip_until = parse_db_datetime(row[1])
+    now = datetime.now()
+
+    if is_vip:
+        if vip_until is None:
+            return {"has_access": True, "is_lifetime": True, "formatted_date": "Cheksiz (VIP)", "days_left": 9999}
+        if vip_until > now:
+            return {
+                "has_access": True,
+                "is_lifetime": False,
+                "formatted_date": vip_until.strftime("%d.%m.%Y %H:%M"),
+                "days_left": max(0, (vip_until - now).days)
+            }
+
+    # Agar umumiy bot yopiq rejimda bo'lsa (SUBSCRIPTION_REQUIRED=True) va foydalanuvchi tasdiqlangan bo'lsa
+    if getattr(config, "SUBSCRIPTION_REQUIRED", False):
+        sub_info = await get_user_subscription_info(user_id)
+        if sub_info["is_active"]:
+            return {
+                "has_access": True,
+                "is_lifetime": sub_info["is_lifetime"],
+                "formatted_date": sub_info["formatted_date"],
+                "days_left": sub_info["days_left"]
+            }
+
+    return {"has_access": False, "is_lifetime": False, "formatted_date": "Obuna faol emas", "days_left": 0}
+
+
+async def upsert_video_solution(
+    category: str,
+    target_key: str,
+    title: str,
+    description: str = "",
+    telegram_file_id: str = "",
+    youtube_url: str = "",
+    duration: int = 0,
+    is_free: int = 1,
+    created_by: int = 0
+) -> int:
+    """Yangi video yechim qo'shish yoki mavjudini yangilash"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO video_solutions
+                (category, target_key, title, description, telegram_file_id, youtube_url, duration, is_free, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(category, target_key) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                telegram_file_id = CASE
+                    WHEN excluded.telegram_file_id != '' THEN excluded.telegram_file_id
+                    ELSE video_solutions.telegram_file_id
+                END,
+                youtube_url = CASE
+                    WHEN excluded.youtube_url != '' THEN excluded.youtube_url
+                    ELSE video_solutions.youtube_url
+                END,
+                duration = CASE
+                    WHEN excluded.duration > 0 THEN excluded.duration
+                    ELSE video_solutions.duration
+                END,
+                is_free = excluded.is_free,
+                created_by = excluded.created_by
+        """, (category, target_key, title, description, telegram_file_id, youtube_url, duration, is_free, created_by))
+        await db.commit()
+        async with db.execute(
+            "SELECT id FROM video_solutions WHERE category = ? AND target_key = ?",
+            (category, target_key)
+        ) as cur:
+            row = await cur.fetchone()
+            vid_id = row[0] if row else 0
+    await export_videos_backup()
+    return vid_id
+
+
+async def get_video_by_id(video_id: int) -> Optional[Dict[str, Any]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM video_solutions WHERE id = ?", (video_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def get_video_by_target(category: str, target_key: str) -> Optional[Dict[str, Any]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM video_solutions WHERE category = ? AND target_key = ?",
+            (category, target_key)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def get_videos_for_prefix(category: str, prefix: str) -> List[Dict[str, Any]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM video_solutions WHERE category = ? AND target_key LIKE ? ORDER BY target_key ASC, id ASC",
+            (category, f"{prefix}%")
+        ) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def get_videos_by_category(category: str) -> List[Dict[str, Any]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM video_solutions WHERE category = ? ORDER BY id DESC",
+            (category,)
+        ) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def get_all_videos(limit: int = 100) -> List[Dict[str, Any]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM video_solutions ORDER BY id DESC LIMIT ?",
+            (limit,)
+        ) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def toggle_video_free(video_id: int) -> Optional[int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT is_free FROM video_solutions WHERE id = ?", (video_id,)) as cur:
+            row = await cur.fetchone()
+            if not row:
+                return None
+            new_val = 0 if int(row[0]) == 1 else 1
+        await db.execute("UPDATE video_solutions SET is_free = ? WHERE id = ?", (new_val, video_id))
+        await db.commit()
+    await export_videos_backup()
+    return new_val
+
+
+async def delete_video_solution(video_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("DELETE FROM video_solutions WHERE id = ?", (video_id,))
+        await db.commit()
+        deleted = cur.rowcount > 0
+    if deleted:
+        await export_videos_backup()
+    return deleted
+
+
+async def increment_video_views(video_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE video_solutions SET views_count = views_count + 1 WHERE id = ?", (video_id,))
+        await db.commit()
+
+
+async def get_video_stats() -> Dict[str, int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*), SUM(CASE WHEN is_free=1 THEN 1 ELSE 0 END), SUM(CASE WHEN is_free=0 THEN 1 ELSE 0 END), COALESCE(SUM(views_count), 0) FROM video_solutions") as cur:
+            row = await cur.fetchone()
+            return {
+                "total": row[0] or 0,
+                "free": row[1] or 0,
+                "paid": row[2] or 0,
+                "views": row[3] or 0
+            }
